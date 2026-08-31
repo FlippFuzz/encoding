@@ -58,6 +58,20 @@ class VMStatus:
     free_space_gb: int
 
 
+def cleanup_stale_winscp_logs(log_dir: str | Path | None = None) -> None:
+    """Purge orphaned or leftover WinSCP log files from previous sessions.
+
+    Args:
+        log_dir: Directory containing WinSCP log files. Defaults to the script directory.
+    """
+    target_dir = Path(__file__).parent if log_dir is None else Path(log_dir)
+    for log_file in target_dir.glob("winscp_*.log"):
+        try:
+            log_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def get_file_stem(filename: str) -> str:
     """Extract clean lowercase stem name from a video filename, stripping .filepart and extensions.
 
@@ -444,6 +458,9 @@ def upload_input_file(
 
 def main() -> None:
     """Execute the main parallel synchronization routine."""
+    # Clean up any leftover WinSCP logs from previous runs
+    cleanup_stale_winscp_logs()
+
     config = load_config("config_transcode.yaml")
 
     local_cfg = config["local"]
