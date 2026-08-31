@@ -217,7 +217,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-config_local.py
+config_*.yaml
 ffmpeg
 ffmpeg-master-latest-linuxarm64-gpl.tar.xz
 01_upload_staging/

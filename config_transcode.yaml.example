@@ -1,0 +1,24 @@
+# Local Windows paths
+local:
+  input_dir: D:\Videos\ToConvert
+  output_dir: D:\Videos\Converted
+  winscp_path: # Optional: leave blank to auto-detect winscp.com alongside this script
+
+# Operational thresholds
+settings:
+  min_vm_free_space_gb: 15
+  max_concurrent_workers: 8
+
+# Transcoding worker virtual machines
+vms:
+  - name: server1
+    ip: 192.168.1.101
+    user: ubuntu
+    key: C:\Keys\server1.pem
+    key_ppk: C:\Keys\server1.ppk
+
+  - name: server2
+    ip: 192.168.1.102
+    user: ubuntu
+    key: C:\Keys\server2.pem
+    key_ppk: C:\Keys\server2.ppk

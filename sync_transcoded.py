@@ -1,50 +1,126 @@
-import os
-import subprocess
+"""Automated parallel synchronization tool for remote video transcoding.
+
+Manages bidirectional synchronization of media files between local storage and
+remote transcoding worker VMs using Fabric (SSH/SFTP) and WinSCP.
+"""
+
+from __future__ import annotations
+
 import glob
-import math
 import logging
+import math
+import os
 import shutil
-from concurrent.futures import ThreadPoolExecutor
-from fabric import Connection, Config
-from paramiko import common
+import subprocess
+import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fabric import Config, Connection
 from paramiko import AutoAddPolicy
 
-# ================= CONFIGURATION =================
-from config_local import VMS, LOCAL_INPUT_DIR, LOCAL_OUTPUT_DIR
-
-# Configure logging to stdout
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
-# Silence verbose Paramiko logs
-logging.getLogger("paramiko").setLevel(logging.WARNING)
-
-# Optimize Paramiko for high-latency/high-bandwidth connections (WinSCP-like behavior)
-# These settings increase the amount of data in flight (like WinSCP does)
-common.DEFAULT_WINDOW_SIZE = 62500000  # 62.5MB (Twice the BDP for 1Gbps @ 250ms)
-common.DEFAULT_MAX_PACKET_SIZE = 32768  # 32KB (Standard SFTP packet limit)
-
-# Remote Linux Paths on the VMs
+# Remote Linux directory structure on worker VMs
 REMOTE_INPUT = "/home/ubuntu/transcode/02_transcode_queue"
 REMOTE_OUTPUT = "/home/ubuntu/transcode/04_transcode_finished"
 REMOTE_STAGING_IN = "/home/ubuntu/transcode/01_upload_staging"
 REMOTE_STAGING_OUT = "/home/ubuntu/transcode/03_transcode_staging"
 
-WINSCP_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "winscp.com"))
-
 # Video extensions to scan for
-VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".m4v")
-# Minimum free space required on VM boot volume to accept a file (in GB)
-MIN_VM_FREE_SPACE_GB = 15
-# =================================================
+VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg")
+
+# Configure logging to standard output
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logging.getLogger("paramiko").setLevel(logging.WARNING)
 
 
-def get_connection(vm) -> Connection:
-    """Establishes a Fabric Connection."""
-    # Create a Config object to set the missing host key policy
+@dataclass
+class VMStatus:
+    """Snapshot of a remote VM state and queued files.
+
+    Attributes:
+        vm: Configuration dictionary for the VM.
+        queued_files: Files waiting in the transcode input queue.
+        staging_out_files: Files currently being transcoded in staging.
+        completed_files: Finished transcode files ready for download.
+        staging_in_files: In-flight or interrupted upload files.
+        free_space_gb: Available disk space in gigabytes on the root filesystem.
+    """
+
+    vm: dict[str, Any]
+    queued_files: list[str]
+    staging_out_files: list[str]
+    completed_files: list[str]
+    staging_in_files: list[str]
+    free_space_gb: int
+
+
+def get_file_stem(filename: str) -> str:
+    """Extract clean lowercase stem name from a video filename, stripping .filepart and extensions.
+
+    Args:
+        filename: Name of the file (e.g. 'videoA.mkv.filepart', 'videoA.mkv', or a path).
+
+    Returns:
+        Normalized lowercase stem string (e.g. 'videoa').
+    """
+    clean_name = os.path.basename(filename)
+    if clean_name.lower().endswith(".filepart"):
+        clean_name = clean_name[:-9]
+    return os.path.splitext(clean_name)[0].lower()
+
+
+def load_config(config_path: str = "config_transcode.yaml") -> dict[str, Any]:
+    """Load and validate the YAML configuration file.
+
+    Args:
+        config_path: Path to the YAML configuration file.
+
+    Returns:
+        Loaded configuration dictionary.
+
+    Raises:
+        FileNotFoundError: If the configuration file cannot be found.
+        ValueError: If mandatory configuration keys are missing.
+    """
+    resolved_path = Path(__file__).parent / config_path if not os.path.isabs(config_path) else Path(config_path)
+
+    if not resolved_path.is_file():
+        msg = f"Configuration file not found at: {resolved_path}"
+        raise FileNotFoundError(msg)
+
+    with open(resolved_path, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+
+    if not isinstance(config, dict):
+        msg = "Configuration file root must be a YAML mapping."
+        raise ValueError(msg)
+
+    local_cfg = config.get("local", {})
+    if not local_cfg.get("input_dir") or not local_cfg.get("output_dir"):
+        msg = "Missing required keys: 'local.input_dir' and 'local.output_dir' must be set."
+        raise ValueError(msg)
+
+    if "vms" not in config or not isinstance(config["vms"], list) or not config["vms"]:
+        msg = "Missing or empty 'vms' list in configuration."
+        raise ValueError(msg)
+
+    return config
+
+
+def get_connection(vm: dict[str, Any]) -> Connection:
+    """Establish a Fabric SSH connection to a worker VM.
+
+    Args:
+        vm: Dictionary containing VM connection parameters.
+
+    Returns:
+        Configured Fabric Connection instance.
+    """
     config = Config()
-    # AutoAddPolicy is equivalent to StrictHostKeyChecking=no
-    # This ensures that unknown host keys are automatically added to known_hosts.
     config.missing_host_key_policy = AutoAddPolicy()
 
     return Connection(
@@ -52,122 +128,130 @@ def get_connection(vm) -> Connection:
         user=vm["user"],
         connect_kwargs={"key_filename": vm["key"]},
         connect_timeout=10,
-        config=config,  # Pass the custom config
+        config=config,
     )
 
 
-def get_vm_free_space_gb(conn, vm_name):
-    """Queries the VM for its available disk space on the root partition."""
+def get_vm_free_space_gb(conn: Connection, vm_name: str) -> int:
+    """Query available disk space in gigabytes on the VM root partition.
+
+    Args:
+        conn: Active Fabric SSH connection.
+        vm_name: Display name of the VM for logging.
+
+    Returns:
+        Available space in gigabytes, or 0 if query fails.
+    """
     try:
-        # hide=True prevents output from leaking to stdout; warn=True prevents exceptions on non-zero exit
         result = conn.run("df -BG --output=avail /", hide=True, warn=True)
         if not result.ok:
             return 0
         output = result.stdout
-    except Exception as e:
-        logging.warning(f"[{vm_name}] Space check failed: {e}")
+    except Exception as exc:
+        logging.warning(f"[{vm_name}] Space check failed: {exc}")
         return 0
 
     for line in output.splitlines():
-        line = line.strip()
-        clean = "".join(c for c in line if c.isdigit())
+        clean = "".join(c for c in line.strip() if c.isdigit())
         if clean:
             return int(clean)
     return 0
 
 
-def list_remote_files(sftp, directory):
-    """Lists files in a remote directory using SFTP."""
+def list_remote_files(sftp: Any, directory: str) -> list[str]:
+    """List non-hidden files in a remote directory via SFTP.
+
+    Args:
+        sftp: Active SFTP client.
+        directory: Remote directory path to inspect.
+
+    Returns:
+        List of filenames found, or an empty list if directory is empty or missing.
+    """
     try:
-        return sftp.listdir(directory)
-    except IOError:
-        # Directory might not exist or be empty
+        return [f for f in sftp.listdir(directory) if not f.startswith(".")]
+    except OSError:
         return []
 
 
-def get_remote_status():
-    """Scans all VMs to categorize files and measure current transcoding load."""
-    active_all = set()
-    staged_map = {}  # {vm_ip: {basenames}}
-    vm_loads = {}  # {vm_ip: active_job_count}
+def query_single_vm_status(vm: dict[str, Any]) -> VMStatus:
+    """Query file queues and available disk space for a single VM.
 
-    for vm in VMS:
-        logging.info(f"Checking status of {vm['name']}...")
-        ip = vm["ip"]
-        staged_map[ip] = set()
-        vm_loads[ip] = 0
-        try:
-            with get_connection(vm) as conn:
-                sftp = conn.sftp()
+    Args:
+        vm: Configuration dictionary for the VM.
 
-                # 1. Input queue and active transcode folders count towards current VM load
-                for folder in [REMOTE_INPUT, REMOTE_STAGING_OUT]:
-                    files = list_remote_files(sftp, folder)
-                    valid_files = [f for f in files if not f.startswith(".")]
+    Returns:
+        A VMStatus instance populated with current remote status.
+    """
+    vm_name = vm["name"]
+    queued_files: list[str] = []
+    staging_out_files: list[str] = []
+    completed_files: list[str] = []
+    staging_in_files: list[str] = []
+    free_space_gb = 0
 
-                    if folder == REMOTE_INPUT:
-                        logging.info(
-                            f"[{vm['name']}] Queued jobs: {', '.join(valid_files) if valid_files else 'None'}"
-                        )
+    try:
+        with get_connection(vm) as conn:
+            sftp = conn.sftp()
+            queued_files = list_remote_files(sftp, REMOTE_INPUT)
+            staging_out_files = list_remote_files(sftp, REMOTE_STAGING_OUT)
+            completed_files = list_remote_files(sftp, REMOTE_OUTPUT)
+            staging_in_files = list_remote_files(sftp, REMOTE_STAGING_IN)
+            free_space_gb = get_vm_free_space_gb(conn, vm_name)
 
-                    # Accumulate load count
-                    vm_loads[ip] += len(valid_files)
-
-                    for f in valid_files:
-                        base, _ = os.path.splitext(f)
-                        active_all.add(base.lower())
-
-                # 2. Finished files are active (to prevent re-uploading), but do not count as transcode load
-                completed_files = list_remote_files(sftp, REMOTE_OUTPUT)
-                for f in completed_files:
-                    if not f.startswith("."):
-                        base, _ = os.path.splitext(f)
-                        active_all.add(base.lower())
-
-                # 3. Check inbound staging for interrupted uploads
-                staging_files = list_remote_files(sftp, REMOTE_STAGING_IN)
-                for f in staging_files:
-                    if not f.startswith("."):
-                        base, _ = os.path.splitext(f)
-                        staged_map[ip].add(base.lower())
-        except Exception as e:
-            logging.error(f"Could not connect to {vm['name']}: {e}")
-
-    return active_all, staged_map, vm_loads
-
-
-def run_winscp_command(vm, command_str):
-    """Executes a command via WinSCP and redirects output to a local log file."""
-    # WinSCP expects a specific connection string format.
-    fingerprint = "*"  # Use wildcard to accept any host key in script mode
-    connection_url = f"sftp://{vm['user']}@{vm['ip']}/"
-
-    # 1. Check if the engine (winscp.exe) exists. .com needs .exe to function.
-    winscp_engine = WINSCP_PATH.replace(".com", ".exe")
-    if not os.path.exists(winscp_engine):
-        logging.error(
-            f"[{vm['name']}] Error: winscp.exe not found in {os.path.dirname(WINSCP_PATH)}"
+        logging.info(
+            f"[{vm_name}] Status: {len(queued_files)} queued, {len(staging_out_files)} transcoding, "
+            f"{len(completed_files)} finished, {len(staging_in_files)} staging/partial, {free_space_gb} GB free."
         )
+    except Exception as exc:
+        logging.error(f"[{vm_name}] Failed to fetch remote status: {exc}")
+
+    return VMStatus(
+        vm=vm,
+        queued_files=queued_files,
+        staging_out_files=staging_out_files,
+        completed_files=completed_files,
+        staging_in_files=staging_in_files,
+        free_space_gb=free_space_gb,
+    )
+
+
+def run_winscp_command(vm: dict[str, Any], command_str: str, winscp_path: str) -> bool:
+    """Execute a batch transfer command via WinSCP.
+
+    Args:
+        vm: Dictionary containing VM details and credentials.
+        command_str: WinSCP batch command to execute (e.g. put or get).
+        winscp_path: Absolute path to the winscp.com executable.
+
+    Returns:
+        True if WinSCP completed successfully, False otherwise.
+    """
+    vm_name = vm["name"]
+    winscp_engine = winscp_path.replace(".com", ".exe")
+    if not os.path.exists(winscp_engine):
+        logging.error(f"[{vm_name}] winscp.exe not found at {os.path.dirname(winscp_path)}")
         return False
 
-    # 2. Resolve the key path.
-    # We only accept .ppk keys for WinSCP.
     key_path = vm.get("key_ppk")
     if not key_path:
-        logging.error(f"[{vm['name']}] Error: 'key_ppk' is required for WinSCP.")
+        logging.error(f"[{vm_name}] 'key_ppk' is required for WinSCP transfers.")
         return False
+
     resolved_key = os.path.abspath(os.path.expanduser(str(key_path)))
-
     if not os.path.exists(resolved_key):
-        logging.error(f"[{vm['name']}] Error: Private key not found: {resolved_key}")
+        logging.error(f"[{vm_name}] Private key (.ppk) not found: {resolved_key}")
         return False
 
-    log_path = os.path.join(os.path.dirname(__file__), f"winscp_{vm['name']}.log")
+    connection_url = f"sftp://{vm['user']}@{vm['ip']}/"
+    task_id = uuid.uuid4().hex[:8]
+    log_path = os.path.join(os.path.dirname(__file__), f"winscp_{vm_name}_{task_id}.log")
+
     winscp_cmd = [
-        WINSCP_PATH,
-        "/ini=nul",  # Use a temporary configuration to ensure script portability
+        winscp_path,
+        "/ini=nul",
         "/rawconfig",
-        "Interface\\FlushConsole=1",  # Force WinSCP to bypass CRT buffering
+        "Interface\\FlushConsole=1",
     ]
 
     try:
@@ -179,10 +263,9 @@ def run_winscp_command(vm, command_str):
                 stderr=subprocess.STDOUT,
                 bufsize=0,
             ) as proc:
-                # Pass commands via stdin to avoid Windows command-line quoting/escaping issues
                 if proc.stdin:
                     commands = [
-                        f'open {connection_url} -privatekey="{resolved_key}" -hostkey={fingerprint}',
+                        f'open {connection_url} -privatekey="{resolved_key}" -hostkey=*',
                         "option batch abort",
                         "option confirm off",
                         command_str,
@@ -195,275 +278,327 @@ def run_winscp_command(vm, command_str):
 
                 proc.wait()
                 if proc.returncode != 0:
-                    logging.error(
-                        f"[{vm['name']}] WinSCP failed (Code {proc.returncode}). Check {os.path.basename(log_path)}"
-                    )
+                    logging.error(f"[{vm_name}] WinSCP failed (Exit code {proc.returncode}). See {log_path}")
                     return False
-            return True
-    except Exception as e:
-        logging.error(f"[{vm['name']}] WinSCP Execution Error: {e}")
+
+        if os.path.exists(log_path):
+            os.remove(log_path)
+        return True
+    except Exception as exc:
+        logging.error(f"[{vm_name}] WinSCP execution error: {exc}")
         return False
 
 
-def upload_file(conn, sftp, vm, local_path, vm_index):
-    """Uploads file to staging with resumption, then moves it to input atomically."""
-    filename = os.path.basename(local_path)
-    vm_name = vm["name"]
-    remote_staging_path = f"{REMOTE_STAGING_IN}/{filename}"
-    remote_input_path = f"{REMOTE_INPUT}/{filename}"
+def download_completed_file(
+    vm: dict[str, Any],
+    filename: str,
+    local_input_dir: str,
+    local_output_dir: str,
+    winscp_path: str,
+) -> bool:
+    """Download a completed video from a remote VM or relocate local original if unoptimized.
 
-    logging.info(f"Uploading '{filename}' to {vm_name} (staging)...")
+    Args:
+        vm: Configuration dictionary for the VM.
+        filename: Name of the transcoded file on the remote VM.
+        local_input_dir: Local path containing raw input videos.
+        local_output_dir: Local destination path for finished videos.
+        winscp_path: Absolute path to the winscp.com executable.
+
+    Returns:
+        True if the file was downloaded or relocated successfully, False otherwise.
+    """
+    vm_name = vm["name"]
+    remote_path = f"{REMOTE_OUTPUT}/{filename}"
+    local_path = os.path.join(local_output_dir, filename)
 
     try:
-        # Resumption logic: Check if remote file exists and get its size
-        remote_size = 0
-        try:
-            remote_stat = sftp.stat(remote_staging_path)
-            remote_size = remote_stat.st_size
-        except IOError:
-            pass  # File doesn't exist yet
+        with get_connection(vm) as conn:
+            sftp = conn.sftp()
+            remote_size = sftp.stat(remote_path).st_size
 
-        local_size = os.path.getsize(local_path)
+            # Locate corresponding local original raw video
+            base_stem = get_file_stem(filename)
+            local_original: str | None = None
+            for ext in VIDEO_EXTENSIONS:
+                candidate = os.path.join(local_input_dir, base_stem + ext)
+                if os.path.exists(candidate):
+                    local_original = candidate
+                    break
 
-        if remote_size > local_size:
-            logging.warning(
-                f"[{vm_name}] Remote staging file larger than local. Overwriting."
-            )
+            # If transcode is not smaller than original, skip download and keep original
+            if local_original and remote_size >= os.path.getsize(local_original):
+                logging.info(
+                    f"[{vm_name}] '{filename}' not smaller than original. Relocating local original to output..."
+                )
+                shutil.move(local_original, local_path)
+                sftp.remove(remote_path)
+                return True
+
+            local_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+            if local_size > remote_size:
+                logging.warning(f"[{vm_name}] Local file larger than remote. Overwriting '{filename}'.")
+                os.remove(local_path)
+                local_size = 0
+
+            if local_size < remote_size:
+                logging.info(f"[{vm_name}] Downloading '{filename}'...")
+                winscp_local_path = os.path.abspath(local_path)
+                cmd = f'get -resume "{remote_path}" "{winscp_local_path}"'
+                if not run_winscp_command(vm, cmd, winscp_path):
+                    return False
+
+            # Verify downloaded size
+            actual_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+            if actual_size != remote_size:
+                logging.error(f"[{vm_name}] Size mismatch for '{filename}': Remote={remote_size}, Local={actual_size}")
+                return False
+
+            logging.info(f"[{vm_name}] Download verified: '{filename}'. Cleaning up remote copy...")
+            sftp.remove(remote_path)
+
+            if local_original and os.path.exists(local_original):
+                logging.info(f"[{vm_name}] Deleting original raw file: {local_original}")
+                os.remove(local_original)
+
+            return True
+    except Exception as exc:
+        logging.error(f"[{vm_name}] Error downloading '{filename}': {exc}")
+        return False
+
+
+def upload_input_file(
+    vm: dict[str, Any],
+    local_path: str,
+    winscp_path: str,
+) -> bool:
+    """Upload a raw video file to staging and atomically move it to the queue.
+
+    Args:
+        vm: Configuration dictionary for the VM.
+        local_path: Local path of the video file to upload.
+        winscp_path: Absolute path to the winscp.com executable.
+
+    Returns:
+        True if the file was uploaded and enqueued successfully, False otherwise.
+    """
+    vm_name = vm["name"]
+    filename = os.path.basename(local_path)
+    remote_staging_path = f"{REMOTE_STAGING_IN}/{filename}"
+    remote_filepart_path = f"{remote_staging_path}.filepart"
+    remote_input_path = f"{REMOTE_INPUT}/{filename}"
+
+    logging.info(f"[{vm_name}] Starting upload for '{filename}'...")
+
+    try:
+        with get_connection(vm) as conn:
+            sftp = conn.sftp()
+
+            # Check existing file or .filepart size for resumption
             remote_size = 0
+            partial_target = remote_staging_path
+            try:
+                remote_size = sftp.stat(remote_staging_path).st_size
+            except OSError:
+                try:
+                    remote_size = sftp.stat(remote_filepart_path).st_size
+                    partial_target = remote_filepart_path
+                except OSError:
+                    pass
 
-        if remote_size < local_size:
-            # Use native absolute paths for WinSCP via stdin
-            winscp_local_path = os.path.abspath(local_path)
+            local_size = os.path.getsize(local_path)
+            if remote_size > local_size:
+                logging.warning(f"[{vm_name}] Staging file larger than local. Overwriting '{filename}'.")
+                try:
+                    sftp.remove(partial_target)
+                except OSError:
+                    pass
+                remote_size = 0
 
-            # WinSCP "put -resume" handles the logic of checking offset and appending.
-            cmd = f'put -resume "{winscp_local_path}" "{remote_staging_path}"'
-            if not run_winscp_command(vm, cmd):
-                return False  # Abort if transfer failed
+            if remote_size < local_size:
+                winscp_local_path = os.path.abspath(local_path)
+                cmd = f'put -resume "{winscp_local_path}" "{remote_staging_path}"'
+                if not run_winscp_command(vm, cmd, winscp_path):
+                    return False
 
-        # Verification step: Check remote size after upload
-        try:
+            # Verify uploaded size
             remote_stat = sftp.stat(remote_staging_path)
             if remote_stat.st_size != local_size:
                 logging.error(
-                    f"[{vm_name}] Upload size mismatch for '{filename}': Local={local_size}, Remote={remote_stat.st_size}"
+                    f"[{vm_name}] Size mismatch for '{filename}': Local={local_size}, Remote={remote_stat.st_size}"
                 )
                 return False
-        except Exception as e:
-            logging.error(f"[{vm_name}] Failed to verify uploaded file size: {e}")
+
+            logging.info(f"[{vm_name}] Upload verified. Moving '{filename}' to transcode queue...")
+            mv_res = conn.run(f'mv "{remote_staging_path}" "{remote_input_path}"', hide=True, warn=True)
+            if mv_res.ok:
+                logging.info(f"[{vm_name}] Successfully enqueued '{filename}'.")
+                return True
+
+            logging.error(f"[{vm_name}] Failed to enqueue file: {mv_res.stderr}")
             return False
-
-        logging.info(f"[{vm_name}] Transfer verified. Moving to input folder...")
-        mv_res = conn.run(
-            f'mv "{remote_staging_path}" "{remote_input_path}"', hide=True, warn=True
-        )
-        if mv_res.ok:
-            logging.info(f"[{vm_name}] Successfully enqueued '{filename}'.")
-            return True
-        else:
-            logging.error(f"[{vm_name}] Error moving file: {mv_res.stderr}")
-    except Exception as e:
-        logging.error(f"Failed to upload '{filename}' to {vm_name}: {e}")
-    return False
+    except Exception as exc:
+        logging.error(f"[{vm_name}] Error uploading '{filename}': {exc}")
+        return False
 
 
-def process_vm(vm, files_to_upload, vm_index):
-    """Handles the full lifecycle (download, space check, upload) for a single VM."""
-    try:
-        with get_connection(
-            vm
-        ) as conn:  # Connection context manager handles client setup
-            sftp = conn.sftp()
+def main() -> None:
+    """Execute the main parallel synchronization routine."""
+    config = load_config("config_transcode.yaml")
 
-            # ------------------ PHASE 1: DOWNLOAD COMPLETED ENCODES ------------------
-            completed_files = list_remote_files(sftp, REMOTE_OUTPUT)
-            for filename in completed_files:
-                if filename.startswith("."):
-                    continue
+    local_cfg = config["local"]
+    local_input_dir = local_cfg["input_dir"]
+    local_output_dir = local_cfg["output_dir"]
 
-                remote_path = f"{REMOTE_OUTPUT}/{filename}"
-                local_path = os.path.join(LOCAL_OUTPUT_DIR, filename)
+    settings_cfg = config.get("settings", {})
+    min_space_gb = int(settings_cfg.get("min_vm_free_space_gb", 15))
+    max_workers = int(settings_cfg.get("max_concurrent_workers", 8))
 
-                try:
-                    remote_size = sftp.stat(remote_path).st_size
+    default_winscp = os.path.abspath(os.path.join(os.path.dirname(__file__), "winscp.com"))
+    winscp_path = local_cfg.get("winscp_path") or default_winscp
 
-                    # Locate the local original raw video
-                    base_name, _ = os.path.splitext(filename)
-                    local_original = None
-                    for ext in VIDEO_EXTENSIONS:
-                        potential_original = os.path.join(
-                            LOCAL_INPUT_DIR, base_name + ext
-                        )
-                        if os.path.exists(potential_original):
-                            local_original = potential_original
-                            break
+    vms = config["vms"]
+    vm_order_map = {vm["ip"]: idx for idx, vm in enumerate(vms)}
 
-                    # OPTIMIZATION: If the remote file size is greater than or equal to our local original,
-                    # the transcode did not save space (or the server kept the original).
-                    # We can skip the download completely and relocate the local original.
-                    if local_original and remote_size >= os.path.getsize(
-                        local_original
-                    ):
-                        logging.info(
-                            f"[{vm['name']}] '{filename}' was not optimized (original is smaller or equal). Skipping download, relocating local copy..."
-                        )
-                        shutil.move(local_original, local_path)
+    os.makedirs(local_output_dir, exist_ok=True)
 
-                        logging.info(f"[{vm['name']}] Deleting remote copy...")
-                        sftp.remove(remote_path)
-                        continue
+    logging.info("--- Phase 1: Parallel VM Status Discovery ---")
+    vm_statuses: list[VMStatus] = []
+    with ThreadPoolExecutor(max_workers=len(vms)) as executor:
+        futures = [executor.submit(query_single_vm_status, vm) for vm in vms]
+        for future in as_completed(futures):
+            vm_statuses.append(future.result())
 
-                    # Fallback to normal download logic if sizes do not match or original isn't found
-                    local_size = (
-                        os.path.getsize(local_path) if os.path.exists(local_path) else 0
-                    )
+    # Sort discovered statuses by original config order
+    vm_statuses.sort(key=lambda s: vm_order_map[s.vm["ip"]])
 
-                    if local_size > remote_size:
-                        logging.warning(
-                            f"[{vm['name']}] Local file larger than remote. Restarting download."
-                        )
-                        local_size = 0
+    # Map VM status attributes for planning
+    active_remotes: set[str] = set()
+    staged_map: dict[str, set[str]] = {}
+    vm_loads: dict[str, int] = {}
+    download_tasks: list[tuple[dict[str, Any], str]] = []
+    vm_space_map: dict[str, int] = {}
 
-                    if local_size < remote_size:
-                        logging.info(f"[{vm['name']}] Downloading '{filename}'...")
-                        # Use native absolute paths for WinSCP via stdin
-                        winscp_local_path = os.path.abspath(local_path)
+    for status in vm_statuses:
+        ip = status.vm["ip"]
+        staged_map[ip] = set()
+        vm_loads[ip] = len(status.queued_files) + len(status.staging_out_files)
+        vm_space_map[ip] = status.free_space_gb
 
-                        # WinSCP "get -resume" for fast, resumable downloads
-                        cmd = f'get -resume "{remote_path}" "{winscp_local_path}"'
-                        if not run_winscp_command(vm, cmd):
-                            continue  # Skip verification/cleanup if download failed
+        for f in status.queued_files + status.staging_out_files + status.completed_files:
+            active_remotes.add(get_file_stem(f))
 
-                    # Verification step: Check local size after download
-                    try:
-                        actual_local_size = (
-                            os.path.getsize(local_path)
-                            if os.path.exists(local_path)
-                            else 0
-                        )
-                        if actual_local_size != remote_size:
-                            logging.error(
-                                f"[{vm['name']}] Download size mismatch for '{filename}': Remote={remote_size}, Local={actual_local_size}"
-                            )
-                            continue
-                    except Exception as e:
-                        logging.error(
-                            f"[{vm['name']}] Failed to verify downloaded file size: {e}"
-                        )
-                        continue
+        for f in status.staging_in_files:
+            staged_map[ip].add(get_file_stem(f))
 
-                    logging.info(
-                        f"[{vm['name']}] Download verified. Deleting remote copy..."
-                    )
-                    sftp.remove(remote_path)
+        for f in status.completed_files:
+            download_tasks.append((status.vm, f))
 
-                    # Delete the original raw video since it was successfully transcoded & optimized
-                    if local_original and os.path.exists(local_original):
-                        logging.info(
-                            f"[{vm['name']}] Deleting local original: {local_original}"
-                        )
-                        os.remove(local_original)
-                except Exception as e:
-                    logging.error(f"[{vm['name']}] Error downloading {filename}: {e}")
-
-            # ------------------ PHASE 2: UPLOAD NEW RAW VIDEOS ------------------
-            if not files_to_upload:
-                return
-
-            space = get_vm_free_space_gb(conn, vm["name"])
-            logging.info(f"[{vm['name']}] Current free space: {space} GB.")
-
-            for local_file in files_to_upload:
-                filename = os.path.basename(local_file)
-                file_size_gb = os.path.getsize(local_file) / (1024**3)
-                required_space = max(MIN_VM_FREE_SPACE_GB, math.ceil(file_size_gb * 3))
-
-                if space > required_space:
-                    success = upload_file(conn, sftp, vm, local_file, vm_index)
-                    if success:
-                        # Update local space tracking for this thread
-                        space -= math.ceil(file_size_gb * 2.5)
-                else:
-                    logging.info(
-                        f"[{vm['name']}] Skipping '{filename}' - insufficient space (needs {required_space} GB)."
-                    )
-    except Exception as e:
-        logging.error(f"[{vm['name']}] Connection or Task failed: {e}")
-
-
-def main():
-    if not os.path.exists(LOCAL_OUTPUT_DIR):
-        os.makedirs(LOCAL_OUTPUT_DIR)
-
-    logging.info("--- Initializing Parallel Sync ---")
-
-    # Get remote status to avoid duplicates, find interrupted uploads, and measure active loads
-    active_remotes, staged_map, vm_loads = get_remote_status()
-
-    # Scan for local candidates
-    logging.info("--- Scanning for New Local Videos ---")
-    all_local_files = [
+    logging.info("--- Phase 2: Scanning Local Files & Balancing Uploads ---")
+    local_candidates = [
         f
-        for f in glob.glob(os.path.join(LOCAL_INPUT_DIR, "*"))
+        for f in glob.glob(os.path.join(local_input_dir, "*"))
         if os.path.isfile(f) and f.lower().endswith(VIDEO_EXTENSIONS)
     ]
 
-    # Filter out files already in Input or Output on any VM
-    files_to_process = [
-        f
-        for f in all_local_files
-        if os.path.splitext(os.path.basename(f))[0].lower() not in active_remotes
-    ]
+    files_to_upload = [f for f in local_candidates if get_file_stem(os.path.basename(f)) not in active_remotes]
 
-    # Print files to process
-    if files_to_process:
-        logging.info("Local files to process:")
-        for f in files_to_process:
-            logging.info(f" - {os.path.basename(f)}")
+    # Load balance and assign upload tasks across VMs
+    upload_tasks: list[tuple[dict[str, Any], str]] = []
+    unassigned_files: list[str] = []
 
-    if not files_to_process:
-        logging.info("No new local videos to process.")
-    else:
-        logging.info(f"Found {len(files_to_process)} candidates. Assigning to VMs...")
+    for file_path in files_to_upload:
+        stem = get_file_stem(os.path.basename(file_path))
+        resumed = False
 
-    # Load-balanced Assignment Logic
-    vm_assignments = [[] for _ in range(len(VMS))]
-    current_loads = [vm_loads.get(vm["ip"], 0) for vm in VMS]
-    unassigned = []
+        # Resume partially uploaded files on the VM where staging began
+        for status in vm_statuses:
+            vm_ip = status.vm["ip"]
+            if stem in staged_map[vm_ip]:
+                upload_tasks.append((status.vm, file_path))
+                vm_loads[vm_ip] += 1
+                resumed = True
+                logging.info(f"Resuming upload of '{os.path.basename(file_path)}' on {status.vm['name']}.")
+                break
 
-    for file_path in files_to_process:
-        basename = os.path.splitext(os.path.basename(file_path))[0].lower()
-        assigned = False
-        # If file was already in staging on a specific VM, resume it there
-        for i, vm in enumerate(VMS):
-            if basename in staged_map[vm["ip"]]:
-                vm_assignments[i].append(file_path)
-                current_loads[
-                    i
-                ] += 1  # Resumed transfer adds to this VM's future processing load
-                assigned = True
+        if not resumed:
+            unassigned_files.append(file_path)
+
+    # Assign remaining files based on: 1) lowest active load, 2) order in config file
+    for file_path in unassigned_files:
+        file_size_gb = os.path.getsize(file_path) / (1024**3)
+        required_space = max(min_space_gb, math.ceil(file_size_gb * 3))
+
+        sorted_vms = sorted(
+            vm_statuses,
+            key=lambda s: (vm_loads[s.vm["ip"]], vm_order_map[s.vm["ip"]]),
+        )
+        assigned_vm = None
+
+        for status in sorted_vms:
+            ip = status.vm["ip"]
+            if vm_space_map[ip] >= required_space:
+                assigned_vm = status.vm
+                upload_tasks.append((assigned_vm, file_path))
+                vm_loads[ip] += 1
+                vm_space_map[ip] -= math.ceil(file_size_gb * 2.5)
                 logging.info(
-                    f"Resuming interrupted upload of '{basename}' on {vm['name']}."
+                    f"Assigned '{os.path.basename(file_path)}' to {assigned_vm['name']} "
+                    f"(Load: {vm_loads[ip]}, Est. Space Left: {vm_space_map[ip]} GB)."
                 )
                 break
-        if not assigned:
-            unassigned.append(file_path)
 
-    # Distribute remaining files to the VM with the lowest current load
-    for file_path in unassigned:
-        min_idx = current_loads.index(min(current_loads))
-        vm_assignments[min_idx].append(file_path)
-        current_loads[min_idx] += 1
-        logging.info(
-            f"Assigned '{os.path.basename(file_path)}' to {VMS[min_idx]['name']} (Estimated Load: {current_loads[min_idx]})."
-        )
+        if not assigned_vm:
+            logging.warning(
+                f"Skipping '{os.path.basename(file_path)}'"
+                f" - No VM has sufficient disk space ({required_space} GB needed)."
+            )
 
-    # Run parallel tasks
-    with ThreadPoolExecutor(max_workers=len(VMS)) as executor:
-        for i, vm in enumerate(VMS):
-            executor.submit(process_vm, vm, vm_assignments[i], i)
+    logging.info(f"--- Phase 3: Parallel Execution ({len(download_tasks)} downloads, {len(upload_tasks)} uploads) ---")
 
-    logging.info("--- All VM tasks submitted ---")
+    if not download_tasks and not upload_tasks:
+        logging.info("No active downloads or uploads required. Everything is up to date.")
+        return
+
+    # Execute downloads and uploads concurrently across all workers
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        task_futures = {}
+
+        for vm, filename in download_tasks:
+            future = executor.submit(
+                download_completed_file,
+                vm,
+                filename,
+                local_input_dir,
+                local_output_dir,
+                winscp_path,
+            )
+            task_futures[future] = f"Download '{filename}' from {vm['name']}"
+
+        for vm, file_path in upload_tasks:
+            future = executor.submit(
+                upload_input_file,
+                vm,
+                file_path,
+                winscp_path,
+            )
+            task_futures[future] = f"Upload '{os.path.basename(file_path)}' to {vm['name']}"
+
+        for future in as_completed(task_futures):
+            task_description = task_futures[future]
+            try:
+                success = future.result()
+                status_label = "SUCCESS" if success else "FAILED"
+                logging.info(f"[{status_label}] {task_description}")
+            except Exception as exc:
+                logging.error(f"[ERROR] {task_description} raised an unexpected exception: {exc}")
+
+    logging.info("--- Parallel sync completed ---")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        logging.info("Sync aborted by user.")
+        sys.exit(0)
